@@ -40,16 +40,16 @@ enum Provider: String, Codable, CaseIterable {
     }
     var color: Color {
         switch self {
-        case .yandex: .yellow
-        case .google: Color(red: 0.5, green: 0.7, blue: 1)
-        case .dropbox: Color(red: 0.35, green: 0.55, blue: 1)
-        case .wetransfer: Color(red: 0.75, green: 0.6, blue: 1)
-        case .mailru: Color(red: 0.3, green: 0.75, blue: 1)
-        case .onedrive: Color(red: 0.4, green: 0.65, blue: 0.95)
-        case .pcloud: Color(red: 0.35, green: 0.85, blue: 0.75)
-        case .video: Color(red: 1, green: 0.45, blue: 0.4)
-        case .music: Color(red: 0.4, green: 0.85, blue: 0.5)
-        case .stream: Color(red: 0.66, green: 0.5, blue: 1)
+        case .yandex: Theme.dyn((1, 0.84, 0.04, 1), (0.7, 0.5, 0, 1))
+        case .google: Theme.dyn((0.5, 0.7, 1, 1), (0.13, 0.4, 0.85, 1))
+        case .dropbox: Theme.dyn((0.35, 0.55, 1, 1), (0.1, 0.33, 0.85, 1))
+        case .wetransfer: Theme.dyn((0.75, 0.6, 1, 1), (0.48, 0.28, 0.85, 1))
+        case .mailru: Theme.dyn((0.3, 0.75, 1, 1), (0, 0.48, 0.78, 1))
+        case .onedrive: Theme.dyn((0.4, 0.65, 0.95, 1), (0.1, 0.4, 0.75, 1))
+        case .pcloud: Theme.dyn((0.35, 0.85, 0.75, 1), (0, 0.52, 0.45, 1))
+        case .video: Theme.dyn((1, 0.45, 0.4, 1), (0.82, 0.22, 0.18, 1))
+        case .music: Theme.dyn((0.4, 0.85, 0.5, 1), (0.12, 0.56, 0.28, 1))
+        case .stream: Theme.dyn((0.66, 0.5, 1, 1), (0.43, 0.26, 0.85, 1))
         }
     }
     var short: String {
@@ -1384,6 +1384,8 @@ final class Job: ObservableObject, Identifiable {
     var gen = 0                              // номер запуска: старый запуск не трогает состояние нового
     var started = Date()
     var lastBytes: Int64 = 0
+    var runStartNet: Int64 = 0               // сколько уже было скачано к началу этого запуска
+    @Published var avgSpeed: Double = 0      // средняя скорость прошлого запуска — видна и у мелких файлов, которые качаются быстрее тика
     var cancelled = false
 
     init(id: UUID = UUID(), link: String, provider: Provider, title: String, files: [RemoteFile], base: URL) {
@@ -1397,7 +1399,8 @@ final class Job: ObservableObject, Identifiable {
     func tick(_ dt: Double) {
         let (now, exp, resumed, prog) = raw.snapshot()
         let net = now - resumed
-        speed = speed * 0.5 + Double(max(0, net - lastBytes)) / dt * 0.5
+        let inst = Double(max(0, net - lastBytes)) / dt
+        speed = speed == 0 ? inst : speed * 0.5 + inst * 0.5
         lastBytes = net; bytesDone = now
         if files.allSatisfy({ $0.size == nil }) { expected = exp }
         if prog != fileProgress { fileProgress = prog }
@@ -1868,6 +1871,8 @@ final class Manager: NSObject, ObservableObject {
         let previous = j.runTask
         j.gen += 1; let myGen = j.gen
         j.state = .running; j.started = Date()
+        let (now0, _, resumed0, _) = j.raw.snapshot()
+        j.lastBytes = now0 - resumed0; j.runStartNet = j.lastBytes; j.speed = 0; j.avgSpeed = 0
         QueueStore.save(jobs)
         keepAwake()
         log("СТАРТ «\(j.title)» → \(j.base.path)")
@@ -1887,6 +1892,8 @@ final class Manager: NSObject, ObservableObject {
                 while await g.next() != nil { if !j.cancelled && !Task.isCancelled, let f = it.next() { g.addTask { await self.one(j, f) } } }
             }
             j.tick(0.25); j.speed = 0; j.current = ""
+            let took = Date().timeIntervalSince(j.started)
+            j.avgSpeed = took > 0.01 ? Double(max(0, j.lastBytes - j.runStartNet)) / took : 0
             if j.gen != myGen { return }   // задачу уже перезапустили — итог подведёт новый запуск
             j.state = j.cancelled ? .stopped : (j.failed.isEmpty ? .done : .failed)
             if j.folderProblem != nil { j.state = .stopped }
@@ -2015,16 +2022,29 @@ final class Manager: NSObject, ObservableObject {
 // MARK: - Интерфейс (стиль: тёмный тёплый, розовый акцент, боковое меню)
 
 enum Theme {
-    static let bg = Color(red: 0.15, green: 0.135, blue: 0.125)
-    static let side = Color(red: 0.135, green: 0.12, blue: 0.11)
-    static let card = Color(red: 0.19, green: 0.175, blue: 0.165)
-    static let row = Color(red: 0.225, green: 0.21, blue: 0.2)
-    static let line = Color.white.opacity(0.07)
+    /// цвет, который сам меняется под тему окна: (тёмная, светлая)
+    static func dyn(_ d: (Double, Double, Double, Double), _ l: (Double, Double, Double, Double)) -> Color {
+        Color(nsColor: NSColor(name: nil) { ap in
+            let c = ap.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? d : l
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
+        })
+    }
+    static let bg = dyn((0.15, 0.135, 0.125, 1), (0.965, 0.955, 0.945, 1))
+    static let side = dyn((0.135, 0.12, 0.11, 1), (0.925, 0.912, 0.898, 1))
+    static let card = dyn((0.19, 0.175, 0.165, 1), (1, 0.995, 0.99, 1))
+    static let row = dyn((0.225, 0.21, 0.2, 1), (0.945, 0.935, 0.925, 1))
+    static let line = dyn((1, 1, 1, 0.07), (0, 0, 0, 0.09))
+    static let green = dyn((0.45, 0.8, 0.55, 1), (0.15, 0.58, 0.3, 1))
+    static let track = dyn((1, 1, 1, 0.08), (0, 0, 0, 0.08))
     // акцент = системный цвет акцента macOS
     static let pink = Color(nsColor: .controlAccentColor)
     static let pinkSoft = Color(nsColor: .controlAccentColor).opacity(0.85)
-    static let text = Color(red: 0.95, green: 0.93, blue: 0.91)
-    static let dim = Color(red: 0.62, green: 0.59, blue: 0.56)
+    static let text = dyn((0.95, 0.93, 0.91, 1), (0.13, 0.12, 0.11, 1))
+    static let dim = dyn((0.62, 0.59, 0.56, 1), (0.45, 0.43, 0.41, 1))
+    /// «light» / «dark» / «system» — меняем внешний вид всего приложения
+    static func apply(_ t: String) {
+        NSApp.appearance = t == "light" ? NSAppearance(named: .aqua) : t == "dark" ? NSAppearance(named: .darkAqua) : nil
+    }
 }
 
 func fileIcon(_ p: String) -> String {
@@ -2116,7 +2136,7 @@ struct PinkBar: View {
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.08))
+                Capsule().fill(Theme.track)
                 Capsule().fill(color).frame(width: max(6, g.size.width * min(1, max(0, value))))
             }
         }.frame(height: 6)
@@ -2397,7 +2417,7 @@ struct JobRow: View {
     @ObservedObject var j: Job
     @ObservedObject var m: Manager
     @State var open = false
-    var color: Color { j.state == .failed ? .red : j.state == .done ? Color(red: 0.45, green: 0.8, blue: 0.55) : Theme.pink }
+    var color: Color { j.state == .failed ? .red : j.state == .done ? Theme.green : Theme.pink }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -2426,7 +2446,9 @@ struct JobRow: View {
                 Label(fmtBytes(j.bytesDone) + (j.expected > 0 ? L(" из ", " of ") + fmtBytes(j.expected) : ""), systemImage: "internaldrive")
                 if j.state == .running {
                     if !j.note.isEmpty { Label(j.note, systemImage: "wand.and.stars").foregroundStyle(Theme.pink) }
-                    else { Label(fmtBytes(Int64(j.speed)) + L("/с", "/s"), systemImage: "speedometer").foregroundStyle(Theme.pink) }
+                    else { Label(j.speed > 0 ? fmtBytes(Int64(j.speed)) + L("/с", "/s") : "…", systemImage: "speedometer").foregroundStyle(Theme.pink) }
+                } else if j.state == .done, j.avgSpeed > 0 {
+                    Label(fmtBytes(Int64(j.avgSpeed)) + L("/с в среднем", "/s average"), systemImage: "speedometer")
                 }
                 Spacer()
                 Button(open ? L("Скрыть файлы", "Hide files") : L("Файлы", "Files")) { open.toggle() }.buttonStyle(.tap).foregroundStyle(Theme.dim)
@@ -2477,7 +2499,7 @@ struct JobRow: View {
                             Text(name).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
                             Text(L("\(done) из \(fs.count)", "\(done) of \(fs.count)")).foregroundStyle(Theme.dim).monospacedDigit()
                             Spacer()
-                            if done == fs.count { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                            if done == fs.count { Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.green) }
                             Image(systemName: "arrow.up.forward.square").foregroundStyle(Theme.dim)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.tap).font(.system(size: 11)).help(L("Открыть папку", "Open folder"))
@@ -2493,7 +2515,7 @@ struct JobRow: View {
                             Text(f.relPath).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
                             Spacer()
                             if let p = j.fileProgress[f.id] {
-                                if p >= 1 { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                                if p >= 1 { Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.green) }
                                 else if p >= 0 { Text("\(Int(p * 100))%").foregroundStyle(Theme.pink).monospacedDigit() } else { ProgressView().controlSize(.mini) }
                             }
                         }.contentShape(Rectangle())
@@ -2507,7 +2529,7 @@ struct JobRow: View {
         switch j.state {
         case .waiting: Pill(text: L("в очереди", "queued"))
         case .running: Pill(text: L("качаю", "downloading"), color: Theme.pink)
-        case .done: Pill(text: L("готово", "done"), color: .green)
+        case .done: Pill(text: L("готово", "done"), color: Theme.green)
         case .stopped: Pill(text: L("на паузе", "paused"), color: .orange)
         case .failed: Pill(text: L("ошибки", "errors"), color: .red)
         }
@@ -2679,7 +2701,7 @@ struct HistoryRow: View {
     }
     @ViewBuilder var statePill: some View {
         switch h.state {
-        case "done": Pill(text: L("готово", "done"), color: .green)
+        case "done": Pill(text: L("готово", "done"), color: Theme.green)
         case "failed": Pill(text: L("с ошибками", "with errors"), color: .red)
         default: Pill(text: L("остановлено", "stopped"), color: .orange)
         }
@@ -2772,6 +2794,7 @@ struct SettingsPage: View {
     @AppStorage("maxJobs") var maxJobs = 2
     @AppStorage("conns") var conns = 8
     @AppStorage("lang") var lang = "ru"
+    @AppStorage("appTheme") var appTheme = "dark"
     @AppStorage("totalConns") var totalConns = 16
     @AppStorage("googleKey") var googleKey = ""
     @AppStorage("ghRepo") var ghRepo = ""
@@ -2789,6 +2812,24 @@ struct SettingsPage: View {
                             Text("Русский").tag("ru")
                             Text("English").tag("en")
                         }.pickerStyle(.segmented).labelsHidden().frame(width: 190)
+                    }.padding(.horizontal, 10).padding(.bottom, 10)
+                }
+                Card {
+                    SectionHeader(text: L("Оформление", "Appearance"))
+                    let title = L("Тема", "Theme"), sub = L("Светлая, тёмная или как в системе — меняется сразу", "Light, dark or same as the system — changes instantly")
+                    let picker = Picker("", selection: $appTheme) {
+                        Text(L("Светлая", "Light")).tag("light")
+                        Text(L("Тёмная", "Dark")).tag("dark")
+                        Text(L("Как в системе", "System")).tag("system")
+                    }.pickerStyle(.segmented).labelsHidden()
+                    // широкое окно — переключатель справа; узкое — под подписью на всю ширину, чтобы не вылезал за рамку
+                    ViewThatFits(in: .horizontal) {
+                        SettingRow(title: title, sub: sub) { picker.fixedSize() }
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.text)
+                            Text(sub).font(.system(size: 12)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
+                            picker.fixedSize()
+                        }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Theme.row, in: RoundedRectangle(cornerRadius: 12))
                     }.padding(.horizontal, 10).padding(.bottom, 10)
                 }
                 Card {
@@ -2984,6 +3025,7 @@ struct ResizeHandle: View {
 struct ContentView: View {
     @StateObject var m = Manager()
     @AppStorage("lang") var lang = "ru"
+    @AppStorage("appTheme") var appTheme = "dark"
     @AppStorage("sideW") var sideW: Double = 230
     @AppStorage("sideHidden") var sideHidden = false
     var running: Int { m.summary.running }
@@ -3062,7 +3104,8 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 780, minHeight: 640)
-        .preferredColorScheme(.dark)
+        .onAppear { Theme.apply(appTheme) }
+        .onChange(of: appTheme) { _, t in Theme.apply(t); log("НАСТРОЙКИ тема → \(t)") }
         .id(lang)                                   // язык поменяли — перерисовываем всё
         .onChange(of: lang) { _, _ in m.status = L("Вставь публичную ссылку — увидишь, что будет скачано", "Paste a public link to see what will be downloaded") }
         // меню схлопнули — всегда возвращаемся на «Скачать»
