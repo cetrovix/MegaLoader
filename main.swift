@@ -1524,6 +1524,22 @@ final class Manager: NSObject, ObservableObject {
     func toggle(_ fs: [RemoteFile]) {
         if mark(fs) == .all { fs.forEach { selected.remove($0.id) } } else { fs.forEach { selected.insert($0.id) } }
     }
+    /// строки текущей папки в порядке показа: сначала папки, потом файлы
+    var rowsHere: [(key: String, files: [RemoteFile])] {
+        folderHere.map { ("d:" + $0, filesUnder(cwd + [$0])) } + filesHere.map { ("f:" + $0.id.uuidString, [$0]) }
+    }
+    private var anchor: String?                   // последняя нажатая строка — начало диапазона для Shift
+    /// клик по строке: обычный и ⌘ — переключает только её; Shift — выделяет всё от прошлой нажатой до этой
+    func click(_ key: String) {
+        let rows = rowsHere
+        guard let j = rows.firstIndex(where: { $0.key == key }) else { return }
+        if NSEvent.modifierFlags.contains(.shift), let a = anchor, let i = rows.firstIndex(where: { $0.key == a }) {
+            rows[min(i, j)...max(i, j)].forEach { $0.files.forEach { selected.insert($0.id) } }
+        } else {
+            toggle(rows[j].files)
+        }
+        anchor = key
+    }
     var totalSpeed: Double { jobs.filter { $0.state == .running }.map(\.speed).reduce(0, +) }
 
     func check() {
@@ -2312,7 +2328,7 @@ struct PickerView: View {
                         ForEach(m.folderHere, id: \.self) { name in
                             let fs = m.filesUnder(m.cwd + [name]); let sz = fs.compactMap(\.size).reduce(0, +)
                             HStack(spacing: 10) {
-                                CheckBox(mark: fs.contains { m.flash.contains($0.id) } ? .all : m.mark(fs)) { m.toggle(fs) }
+                                CheckBox(mark: fs.contains { m.flash.contains($0.id) } ? .all : m.mark(fs)) { m.click("d:" + name) }
                                 Image(systemName: "folder.fill").foregroundStyle(Theme.pinkSoft)
                                 Text(name).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
                                 Text(L("\(fs.count) файлов", "\(fs.count) files") + (sz > 0 ? " · " + fmtBytes(sz) : "")).foregroundStyle(Theme.dim).font(.system(size: 11))
@@ -2326,12 +2342,12 @@ struct PickerView: View {
                             .background(fs.contains { m.flash.contains($0.id) } ? Theme.pink.opacity(0.45) : m.mark(fs) == .none ? Theme.row.opacity(0.6) : Theme.pink.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2) { m.cwd.append(name) }
-                            .onTapGesture { m.toggle(fs) }
+                            .onTapGesture { m.click("d:" + name) }
                         }
                         ForEach(m.filesHere) { f in
                             let on = m.selected.contains(f.id); let fl = m.flash.contains(f.id)
                             HStack(spacing: 10) {
-                                CheckBox(mark: on || fl ? .all : .none) { m.toggle([f]) }
+                                CheckBox(mark: on || fl ? .all : .none) { m.click("f:" + f.id.uuidString) }
                                 Image(systemName: m.provider == .music ? "music.note" : m.provider?.isVideo == true ? "play.rectangle" : fileIcon(f.relPath)).frame(width: 16).foregroundStyle(Theme.dim)
                                 Text((f.relPath as NSString).lastPathComponent).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
                                 Spacer()
@@ -2339,7 +2355,7 @@ struct PickerView: View {
                             }.font(.system(size: 13)).padding(.horizontal, 12).padding(.vertical, 7)
                             .background(fl ? Theme.pink.opacity(0.45) : on ? Theme.pink.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
                             .contentShape(Rectangle())
-                            .onTapGesture { m.toggle([f]) }
+                            .onTapGesture { m.click("f:" + f.id.uuidString) }
                         }
                     }.padding(8)
                 }.frame(minHeight: 120, maxHeight: listMax)
