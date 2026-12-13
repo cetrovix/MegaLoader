@@ -4,6 +4,7 @@ import SwiftUI
 import AppKit
 import Foundation
 import SystemConfiguration
+import Network
 
 // MARK: - Модель
 
@@ -79,8 +80,8 @@ func human(_ e: Error) -> String {
             switch c {
             case 401, 403: return L("Доступ закрыт. Попроси владельца открыть ссылку для всех («Доступ по ссылке»).", "Access denied. Ask the owner to make the link public (“Anyone with the link”).")
             case 404, 410: return L("Файла по ссылке больше нет — его удалили или переместили на диске владельца.", "The file is no longer available — the owner deleted or moved it.")
-            case 429: return L("Сервис временно ограничил скачивание. Подожди 10–15 минут и нажми «Продолжить».", "The service has temporarily limited downloads. Wait 10–15 minutes and press “Resume”.")
-            case 500...599: return L("У сервиса сейчас сбой (ошибка \(c)). Попробуй «Продолжить» чуть позже.", "The service is having problems (error \(c)). Try “Resume” a bit later.")
+            case 429: return L("Сервис временно ограничил скачивание. Сам попробую снова чуть позже — с того же места.", "The service has temporarily limited downloads. I'll retry a bit later on my own — from the same spot.")
+            case 500...599: return L("У сервиса сейчас сбой (ошибка \(c)). Сам попробую снова чуть позже — с того же места.", "The service is having problems (error \(c)). I'll retry a bit later on my own — from the same spot.")
             default: return L("Сервис ответил ошибкой \(c). Попробуй «Продолжить»; если повторится — открой Журнал.", "The service returned error \(c). Try “Resume”; if it happens again, open the Log.")
             }
         case .parse(let s): return s.prefix(1).uppercased() + s.dropFirst() + "."
@@ -88,12 +89,12 @@ func human(_ e: Error) -> String {
     }
     if let u = e as? URLError {
         switch u.code {
-        case .notConnectedToInternet: return L("Нет интернета. Как только сеть появится — нажми «Продолжить», докачается с того же места.", "No internet. Once you're back online, press “Resume” — it will continue where it stopped.")
-        case .timedOut: return L("Сервер слишком долго не отвечал. Нажми «Продолжить» — докачается с того же места.", "The server took too long to respond. Press “Resume” — it will continue where it stopped.")
-        case .networkConnectionLost: return L("Связь оборвалась. Нажми «Продолжить» — докачается с того же места.", "The connection dropped. Press “Resume” — it will continue where it stopped.")
+        case .notConnectedToInternet: return L("Нет интернета. Как только сеть появится — продолжу сам с того же места.", "No internet. Once you're back online, I'll continue on my own from the same spot.")
+        case .timedOut: return L("Сервер слишком долго не отвечал (часто — смена сети). Продолжу сам с того же места.", "The server took too long to respond (often a network switch). I'll continue on my own from the same spot.")
+        case .networkConnectionLost: return L("Связь оборвалась. Продолжу сам с того же места, как только сеть вернётся.", "The connection dropped. I'll continue on my own from the same spot once the network is back.")
         case .cannotFindHost, .dnsLookupFailed: return L("Не получается найти сервер. Проверь интернет или VPN.", "Can't reach the server. Check your internet or VPN.")
         case .cancelled: return L("Остановлено.", "Stopped.")
-        default: return L("Проблема с сетью (\(u.code.rawValue)). Нажми «Продолжить» — докачается с того же места.", "Network problem (\(u.code.rawValue)). Press “Resume” — it will continue where it stopped.")
+        default: return L("Проблема с сетью (\(u.code.rawValue)). Продолжу сам с того же места, как только сеть вернётся.", "Network problem (\(u.code.rawValue)). I'll continue on my own from the same spot once the network is back.")
         }
     }
     let n = e as NSError
@@ -109,6 +110,47 @@ func human(_ e: Error) -> String {
     if n.domain == NSPOSIXErrorDomain && n.code == 28 { return L("На диске закончилось место. Освободи место и нажми «Продолжить».", "The disk is full. Free up some space and press “Resume”.") }
     if n.domain == NSPOSIXErrorDomain && n.code == 2 { return L("Папку загрузки переместили или удалили. Укажи её новое место — загрузка продолжится.", "The download folder was moved or deleted. Show its new location and the download will continue.") }
     return e.localizedDescription
+}
+
+/// сбой из-за сети (обрыв, смена сети, таймаут, сервер временно лёг) — такое докачиваем сами, без кнопки
+func isNetFailure(_ e: Error) -> Bool {
+    if !NetWatch.shared.up { return true }
+    if let u = e as? URLError {
+        return [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                .secureConnectionFailed, .internationalRoamingOff, .dataNotAllowed, .callIsActive, .resourceUnavailable, .cannotLoadFromNetwork,
+                .backgroundSessionWasDisconnected, .badServerResponse, .zeroByteResource, .cannotParseResponse].contains(u.code)
+    }
+    if case LoaderError.http(let c) = e { return c == 408 || c == 429 || (500...599).contains(c) }
+    if case LoaderError.parse(let s) = e {
+        let l = s.lowercased()
+        return s.hasPrefix("NET|") || Net.isNetError(s) || l.contains("проблема с сетью") || l.contains("не удаётся связаться") || l.contains("network or vpn issue") || l.contains("can't reach")
+    }
+    let n = e as NSError
+    if n.domain == NSPOSIXErrorDomain { return [50, 51, 54, 57, 60, 61, 64, 65].contains(n.code) }   // сеть недоступна, сброс, таймаут…
+    if let u = n.userInfo[NSUnderlyingErrorKey] as? Error { return isNetFailure(u) }
+    return false
+}
+
+/// есть ли сеть сейчас; при появлении (и при смене сети) зовёт onUp — упавшие из-за сети загрузки продолжаются сами
+final class NetWatch: @unchecked Sendable {
+    static let shared = NetWatch()
+    private let mon = NWPathMonitor()
+    private let lock = NSLock()
+    private var _up = true, _forced: Bool? = nil
+    var onChange: ((Bool) -> Void)?
+    var up: Bool { lock.lock(); defer { lock.unlock() }; return _forced ?? _up }
+    /// для проверки: «выдернуть сеть» без выдёргивания (nil — как на самом деле)
+    func force(_ v: Bool?) { lock.lock(); _forced = v; let u = v ?? _up; lock.unlock(); DispatchQueue.main.async { self.onChange?(u) } }
+    private init() {
+        mon.pathUpdateHandler = { [weak self] p in
+            guard let s = self else { return }
+            let now = p.status == .satisfied
+            s.lock.lock(); let was = s._up; s._up = now; let u = s._forced ?? now; s.lock.unlock()
+            if was != now { log("СЕТЬ: \(now ? "появилась" : "пропала")") } else if now { log("СЕТЬ: сменилась") }
+            DispatchQueue.main.async { s.onChange?(u) }
+        }
+        mon.start(queue: DispatchQueue(label: "netwatch"))
+    }
 }
 
 /// язык интерфейса: «ru» (по умолчанию) или «en»
@@ -570,6 +612,15 @@ enum Net {
         ("tumblr.com", "Tumblr"), ("spotify", "Spotify"), ("threads.net", "Threads"), ("twitch.tv", "Twitch")]
     static func blockedName(_ link: String) -> String? { let l = link.lowercased(); return blockedRU.first { l.contains($0.0) }?.1 }
     static func needsVPN(_ link: String) -> Bool { blockedName(link) != nil }
+    /// когда сервис в последний раз реально отдал файл. Если он работал только что — сбой одного трека не блокировка, и про VPN молчим
+    nonisolated(unsafe) static var lastOK: [String: Date] = [:]
+    static let okLock = NSLock()
+    static func serviceKey(_ link: String) -> String { blockedName(link) ?? Media.host(link) }
+    static func markOK(_ link: String) { okLock.lock(); lastOK[serviceKey(link)] = Date(); okLock.unlock() }
+    static func workedRecently(_ link: String) -> Bool {
+        okLock.lock(); defer { okLock.unlock() }
+        return lastOK[serviceKey(link)].map { Date().timeIntervalSince($0) < 20 * 60 } ?? false
+    }
     static func isNetError(_ t: String) -> Bool {
         let l = t.lowercased()
         return ["could not resolve host", "dns", "timed out", "timeout", "connection reset", "failed to perform", "transporterror", "nodename nor servname",
@@ -727,12 +778,21 @@ enum Media {
         let t = errorText(err)
         let l = err.lowercased()
         let blockedLike = Net.isNetError(err) || l.contains("sign in to confirm") || l.contains("not a bot") || l.contains("403")
+        let lastErr = err.split(separator: "\n").last { $0.contains("ERROR") }.map(String.init) ?? err.split(separator: "\n").last.map(String.init) ?? ""
+        log("    движок: \(lastErr.trimmingCharacters(in: .whitespaces))")   // настоящая причина — в журнал
+        // Spotify-треки ищутся на YouTube: пишем, откуда на самом деле качали
+        let via = link.hasPrefix("ytsearch") ? L("Трек ищется на YouTube. ", "The track is matched on YouTube. ") : ""
+        // сервис только что отдавал файлы — значит, сеть и VPN в порядке, это разовый отказ по одному файлу
+        if blockedLike, let name = Net.blockedName(link), Net.workedRecently(link) {
+            return via + L("\(name) временно не отдал этот файл (разовый сбой или ограничение на частые запросы), хотя остальное качается. Нажми ▶ чуть позже, чтобы докачать.",
+                           "\(name) temporarily refused this file (a one-off error or rate limit), while the rest downloads fine. Press \u{25B6} a bit later to finish.")
+        }
         if blockedLike, let name = Net.blockedName(link) {
             if Net.vpnOn {
                 return L("\(name) не ответил даже через VPN. Похоже, твой VPN-сервер тоже заблокирован этим сервисом — выбери VPN другой страны и попробуй снова.",
                          "\(name) didn't respond even through the VPN. Your VPN server may be blocked too \u{2014} pick a server in another country and try again.")
             }
-            return L("\(name) в России заблокирован или замедлен, поэтому без VPN не работает. Включи VPN (лучше другой страны) и попробуй снова.",
+            return via + L("\(name) в России заблокирован или замедлен, поэтому без VPN не работает. Включи VPN (лучше другой страны) и попробуй снова.",
                      "\(name) is blocked or throttled in Russia, so it doesn't work without a VPN. Turn on a VPN (preferably another country) and try again.")
         }
         return t
@@ -808,6 +868,7 @@ enum Media {
             r = r2
         }
         guard r.code == 0, let j = try? JSONSerialization.jsonObject(with: Data(r.out.utf8)) as? [String: Any] else { throw LoaderError.parse(errorText(r.err, link: link)) }
+        Net.markOK(link)
         let site = prettySite((j["extractor_key"] as? String ?? j["ie_key"] as? String ?? "").replacingOccurrences(of: "Tab", with: ""))
         let q = music ? "audio" : "2160"
         if (j["_type"] as? String) == "playlist" {
@@ -858,6 +919,15 @@ enum Media {
     /// скачать одно видео/трек; прогресс — в raw, пауза — остановкой процесса (докачка через .part)
     static func download(url: String, quality: String, dir: URL, name: String, raw: Raw, fid: UUID) async throws -> URL {
         try await ensure { _ in }
+        do { let out = try await downloadAttempt(url: url, quality: quality, dir: dir, name: name, raw: raw, fid: fid); Net.markOK(url); return out }
+        catch where !(error is CancellationError) && !raw.cancelled && Net.workedRecently(url) {
+            // сервис только что отдавал другие файлы — один отказ почти всегда разовый (403, ограничение частоты). Ещё одна попытка
+            log("МЕДИА: \(name) — разовый отказ при рабочем сервисе, повтор через 4 с")
+            try await Task.sleep(nanoseconds: 4_000_000_000)
+            let out = try await downloadAttempt(url: url, quality: quality, dir: dir, name: name, raw: raw, fid: fid); Net.markOK(url); return out
+        }
+    }
+    static func downloadAttempt(url: String, quality: String, dir: URL, name: String, raw: Raw, fid: UUID) async throws -> URL {
         let h = host(url)
         do { return try await downloadOnce(url: url, quality: quality, dir: dir, name: name, raw: raw, fid: fid, sys: preferSys.contains(h)) }
         catch LoaderError.parse(let msg) where msg.hasPrefix("NET|") && !preferSys.contains(h) && (Net.vpnOn || Net.proxy != nil || !Net.needsVPN(url)) {
@@ -1074,7 +1144,7 @@ func fmtBytes(_ b: Int64) -> String {
 // MARK: - Журнал (~/Library/Logs/MegaLoader.log)
 
 let logURL: URL = {
-    let d = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+    let d = ProcessInfo.processInfo.environment["DL_DATA_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
     try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
     return d.appendingPathComponent("MegaLoader.log")
 }()
@@ -1103,7 +1173,7 @@ struct HistoryItem: Codable, Identifiable {
 }
 enum History {
     static let url: URL = {
-        let d = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/DiskLoader")
+        let d = ProcessInfo.processInfo.environment["DL_DATA_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/DiskLoader")
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d.appendingPathComponent("history.json")
     }()
@@ -1122,6 +1192,8 @@ final class Raw: @unchecked Sendable {
     func setExpected(_ f: UUID, _ n: Int64) { lock.lock(); expected[f] = n; lock.unlock() }
     func add(_ f: UUID, _ n: Int64) { lock.lock(); bytes[f, default: 0] += n; lock.unlock() }
     func addResumed(_ f: UUID, _ n: Int64) { lock.lock(); bytes[f, default: 0] += n; resumed += n; lock.unlock() }
+    /// на диске у файла уже n байт: счётчик файла = n (что уже было учтено — не прибавляем второй раз)
+    func setResumed(_ f: UUID, _ n: Int64) { lock.lock(); let old = bytes[f] ?? 0; bytes[f] = n; resumed += n - old; lock.unlock() }
     func reset(_ f: UUID) { lock.lock(); bytes[f] = 0; lock.unlock() }
     private var _note = ""
     var note: String { get { lock.lock(); defer { lock.unlock() }; return _note } set { lock.lock(); _note = newValue; lock.unlock() } }
@@ -1279,23 +1351,24 @@ func downloadFile(urls: [URL], dest: URL, renameFromServer: Bool, raw: Raw, fid:
     if let size { raw.setExpected(fid, size) }
     // уже скачан целиком — пропускаем
     if let size, let a = try? FileManager.default.attributesOfItem(atPath: final.path), (a[.size] as? NSNumber)?.int64Value == size {
-        raw.addResumed(fid, size); log("    уже есть, пропускаю: \(final.lastPathComponent)"); return final
+        raw.setResumed(fid, size); log("    уже есть, пропускаю: \(final.lastPathComponent)"); return final
     }
     try await ActiveFiles.shared.lock(final.path)
     defer { Task { await ActiveFiles.shared.unlock(final.path) } }
     if let size, let a = try? FileManager.default.attributesOfItem(atPath: final.path), (a[.size] as? NSNumber)?.int64Value == size {
-        raw.addResumed(fid, size); return final
+        raw.setResumed(fid, size); return final
     }
     let part = URL(fileURLWithPath: final.path + ".part"), stateURL = URL(fileURLWithPath: final.path + ".part.json")
     // 2. план частей (или продолжение прошлого)
     var st: SegState
     if let d = try? Data(contentsOf: stateURL), let old = try? JSONDecoder().decode(SegState.self, from: d), old.size == (size ?? -1),
        FileManager.default.fileExists(atPath: part.path) {
-        st = old; let done = st.segs.map { $0[2] }.reduce(0, +); raw.addResumed(fid, done)
+        st = old; let done = st.segs.map { $0[2] }.reduce(0, +); raw.setResumed(fid, done)
         log("    докачка с \(fmtBytes(done)) из \(fmtBytes(old.size))")
     } else {
         try? FileManager.default.removeItem(at: part)
         FileManager.default.createFile(atPath: part.path, contents: nil)
+        raw.setResumed(fid, 0)   // начинаем файл с нуля — прошлые байты этого файла в счётчике не нужны
         if let size, p.ranges, size > 16 * 1_048_576 {
             let n = Int(min(Int64(max(1, conns)), max(1, size / (8 * 1_048_576))))
             let chunk = size / Int64(n)
@@ -1334,9 +1407,10 @@ func downloadFile(urls: [URL], dest: URL, renameFromServer: Bool, raw: Raw, fid:
                     } catch {
                         if raw.cancelled || error is CancellationError { saveState(); throw CancellationError() }
                         if case LoaderError.http(let c) = error, [401, 403, 404, 410].contains(c) { saveState(); throw error }
+                        if !NetWatch.shared.up { saveState(); throw URLError(.notConnectedToInternet) }   // сети нет — ждать её будет задача целиком
                         attempt += 1
                         if attempt > 6 { saveState(); throw error }
-                        if st.segs.count == 1 && !p.ranges { stLock.lock(); stBox.segs[i][2] = 0; stLock.unlock(); raw.reset(fid) }
+                        if st.segs.count == 1 && !p.ranges { stLock.lock(); stBox.segs[i][2] = 0; stLock.unlock(); raw.setResumed(fid, 0) }
                         log("    сбой части \(i + 1) (\(human(error))), повтор \(attempt)/6")
                         try await Task.sleep(nanoseconds: UInt64(min(30, 1 << attempt)) * 1_000_000_000)
                     }
@@ -1387,6 +1461,12 @@ final class Job: ObservableObject, Identifiable {
     var runStartNet: Int64 = 0               // сколько уже было скачано к началу этого запуска
     @Published var avgSpeed: Double = 0      // средняя скорость прошлого запуска — видна и у мелких файлов, которые качаются быстрее тика
     var cancelled = false
+    // автопродолжение после сетевого сбоя: задача красная, но сама продолжит, когда сеть вернётся
+    @Published var autoRetry = false
+    @Published var nextAuto = Date.distantFuture
+    var netFails = 0                          // сколько файлов этого запуска упало из-за сети
+    var autoTries = 0                         // автопопыток подряд без прогресса
+    var bytesAtAuto: Int64 = -1
 
     init(id: UUID = UUID(), link: String, provider: Provider, title: String, files: [RemoteFile], base: URL) {
         self.id = id; self.link = link; self.provider = provider; self.title = title; self.files = files; self.base = base
@@ -1410,11 +1490,11 @@ final class Job: ObservableObject, Identifiable {
 
 // MARK: - Сохранение очереди между запусками
 
-struct JobRecord: Codable { let id: UUID; let link: String; let provider: Provider; let title: String; let files: [RemoteFile]; let base: URL; let state: Job.State; var completed: Set<UUID>? = nil; var bookmark: Data? = nil; var saved: [UUID: String]? = nil }
+struct JobRecord: Codable { let id: UUID; let link: String; let provider: Provider; let title: String; let files: [RemoteFile]; let base: URL; let state: Job.State; var completed: Set<UUID>? = nil; var bookmark: Data? = nil; var saved: [UUID: String]? = nil; var auto: Bool? = nil }
 enum QueueStore {
     static let url = History.url.deletingLastPathComponent().appendingPathComponent("queue.json")
     @MainActor static func save(_ jobs: [Job]) {
-        let recs = jobs.map { JobRecord(id: $0.id, link: $0.link, provider: $0.provider, title: $0.title, files: $0.files, base: $0.base, state: $0.state, completed: $0.completed, bookmark: $0.bookmark, saved: $0.saved) }
+        let recs = jobs.map { JobRecord(id: $0.id, link: $0.link, provider: $0.provider, title: $0.title, files: $0.files, base: $0.base, state: $0.state, completed: $0.completed, bookmark: $0.bookmark, saved: $0.saved, auto: $0.autoRetry ? true : nil) }
         try? JSONEncoder().encode(recs).write(to: url, options: .atomic)
     }
     static func load() -> [JobRecord] { (try? JSONDecoder().decode([JobRecord].self, from: Data(contentsOf: url))) ?? [] }
@@ -1449,6 +1529,7 @@ final class Manager: NSObject, ObservableObject {
     @Published var update: (version: String, url: URL, zip: URL?)? = nil
     @Published var updateProgress: Double? = nil     // nil — не качаем; 0…1 — загрузка обновления
     @Published var updateNote = ""
+    @Published var online = true
     static let defaultRepo = "cetrovix/MegaLoader"
     private var activity: NSObjectProtocol?
 
@@ -1476,6 +1557,7 @@ final class Manager: NSObject, ObservableObject {
                 j.completed = r.completed ?? []
                 j.bookmark = r.bookmark
                 j.saved = r.saved ?? [:]
+                if r.auto == true && r.state == .failed { j.autoRetry = true; j.nextAuto = Date().addingTimeInterval(3) }
                 j.doneCount = j.completed.count
                 for f in j.files where j.completed.contains(f.id) { if let sz = f.size { j.raw.setExpected(f.id, sz); j.raw.addResumed(f.id, sz) } }
                 j.tick(0.25); j.speed = 0
@@ -1494,6 +1576,13 @@ final class Manager: NSObject, ObservableObject {
             if resume > 0 { status = L("Продолжаю незаконченные загрузки: \(resume)", "Resuming unfinished downloads: \(resume)") }
             DispatchQueue.main.async { self.pump() }
         }
+        // сеть вернулась (или сменилась) — упавшее из-за сети продолжаем сразу; плюс проверка раз в 2 с по расписанию повторов
+        NetWatch.shared.onChange = { [weak self] up in
+            guard let s = self else { return }
+            if s.online != up { s.online = up }
+            if up { s.autoResume(now: true) }
+        }
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor in self?.autoResume(now: false) } }
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let s = self else { return }
@@ -1752,7 +1841,7 @@ final class Manager: NSObject, ObservableObject {
 
     func stop(_ j: Job) {
         log("СТОП «\(j.title)»")
-        j.cancelled = true
+        j.cancelled = true; j.autoRetry = false
         if j.state == .waiting { j.state = .stopped; QueueStore.save(jobs); return }
         guard j.state == .running else { return }
         j.raw.cancelAll(); j.runTask?.cancel()
@@ -1842,14 +1931,26 @@ final class Manager: NSObject, ObservableObject {
         else { notify(L("Папка «\(u.lastPathComponent)» перемещена или удалена.", "The folder \u{201c}\(u.lastPathComponent)\u{201d} was moved or deleted.")) }
     }
 
+    /// пауза между автопопытками: 10 с, 20 с, 40 с … до 5 мин (сеть появилась — сразу, без ожидания)
+    static func autoDelay(_ tries: Int) -> Double { min(300, 10 * pow(2, Double(min(tries, 6)))) }
+    /// красные из-за сети задачи продолжаем сами с того же места
+    func autoResume(now: Bool) {
+        guard NetWatch.shared.up else { return }
+        for j in jobs where j.state == .failed && j.autoRetry && (now || Date() >= j.nextAuto) {
+            j.autoTries += 1; j.bytesAtAuto = j.bytesDone
+            log("АВТОПРОДОЛЖЕНИЕ «\(j.title)» (попытка \(j.autoTries)\(now ? ", сеть появилась" : ""))")
+            resume(j, auto: true)
+        }
+    }
     /// продолжить с того места, где встали: готовые файлы пропускаем, недокачанный докачиваем
-    func resume(_ j: Job) {
+    func resume(_ j: Job, auto: Bool = false) {
+        if !auto { j.autoTries = 0; j.bytesAtAuto = -1 }
         if !ensureFolder(j) { return }
         log("ПРОДОЛЖИТЬ «\(j.title)»: готово \(j.completed.count) из \(j.files.count)")
         j.cancelled = false; j.raw.resume(); j.failed = []; j.state = .waiting
         QueueStore.save(jobs); pump()
     }
-    func remove(_ j: Job) { if j.state == .running { j.raw.cancelAll(); j.runTask?.cancel(); j.cancelled = true }; jobs.removeAll { $0 === j }; QueueStore.save(jobs) }
+    func remove(_ j: Job) { j.autoRetry = false; if j.state == .running { j.raw.cancelAll(); j.runTask?.cancel(); j.cancelled = true }; jobs.removeAll { $0 === j }; QueueStore.save(jobs) }
     func retry(_ j: Job) {
         log("ПОВТОР «\(j.title)»")
         let nj = Job(link: j.link, provider: j.provider, title: j.title, files: j.files, base: j.base)
@@ -1870,7 +1971,7 @@ final class Manager: NSObject, ObservableObject {
     private func run(_ j: Job) {
         let previous = j.runTask
         j.gen += 1; let myGen = j.gen
-        j.state = .running; j.started = Date()
+        j.state = .running; j.started = Date(); j.netFails = 0; j.nextAuto = .distantFuture
         let (now0, _, resumed0, _) = j.raw.snapshot()
         j.lastBytes = now0 - resumed0; j.runStartNet = j.lastBytes; j.speed = 0; j.avgSpeed = 0
         QueueStore.save(jobs)
@@ -1897,7 +1998,14 @@ final class Manager: NSObject, ObservableObject {
             if j.gen != myGen { return }   // задачу уже перезапустили — итог подведёт новый запуск
             j.state = j.cancelled ? .stopped : (j.failed.isEmpty ? .done : .failed)
             if j.folderProblem != nil { j.state = .stopped }
-            if j.state != .stopped { history.insert(HistoryItem(date: Date(), title: j.title, provider: j.provider.rawValue, link: j.link, path: j.base.path,
+            // упало из-за сети — остаётся красной, но продолжится сама (сеть появится или по расписанию). 30 попыток подряд без единого байта — сдаёмся
+            if j.state == .failed && j.netFails > 0 {
+                if j.bytesDone > j.bytesAtAuto { j.autoTries = 0 }
+                j.autoRetry = j.autoTries < 30
+                j.nextAuto = Date().addingTimeInterval(Manager.autoDelay(j.autoTries))
+                log(j.autoRetry ? "  сетевой сбой: продолжу сам через \(Int(Manager.autoDelay(j.autoTries))) с или как только появится сеть" : "  сетевой сбой: 30 попыток без прогресса — жду нажатия «Продолжить»")
+            } else { j.autoRetry = false; j.autoTries = 0 }
+            if j.state != .stopped && !j.autoRetry { history.insert(HistoryItem(date: Date(), title: j.title, provider: j.provider.rawValue, link: j.link, path: j.base.path,
                                        files: j.doneCount, total: j.files.count, bytes: j.bytesDone, state: "\(j.state)",
                                        seconds: Date().timeIntervalSince(j.started), bookmark: j.bookmark ?? (try? j.base.bookmarkData()), site: siteOf(j.files), file: j.files.count == 1 ? j.files.first.flatMap { j.saved[$0.id] } : nil), at: 0)
             History.save(history) }
@@ -1915,6 +2023,7 @@ final class Manager: NSObject, ObservableObject {
         j.current = f.relPath
         log("  ↓ \(f.relPath)")
         do {
+            if !NetWatch.shared.up { throw URLError(.notConnectedToInternet) }
             try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
             var urls: [URL] = []; var rename = false
             switch f.source {
@@ -1948,6 +2057,7 @@ final class Manager: NSObject, ObservableObject {
             }
             if j.cancelled || error is CancellationError || Task.isCancelled { log("  ■ \(f.relPath): остановлено, недокачанное сохранено для докачки"); return }
             log("  ✗ \(f.relPath): \(error.localizedDescription)")
+            if isNetFailure(error) { j.netFails += 1 }
             j.failed.append(f.relPath + " — " + human(error))
         }
     }
@@ -2473,6 +2583,14 @@ struct JobRow: View {
                         }
                     }
                     if j.failed.count > 4 { Text(L("и ещё \(j.failed.count - 4) — подробности в Журнале", "and \(j.failed.count - 4) more — see the Log")).foregroundStyle(Theme.dim) }
+                    if j.state == .failed && j.autoRetry {
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            let left = Int(max(0, j.nextAuto.timeIntervalSinceNow).rounded())
+                            Label(!m.online ? L("Нет сети. Продолжу сам с того же места, как только она появится.", "No network. I'll continue from the same spot as soon as it's back.")
+                                  : L("Продолжу сам с того же места через \(left) с (или сразу, как сменится сеть).", "I'll continue from the same spot in \(left) s (or right away when the network changes)."),
+                                  systemImage: "arrow.clockwise.circle.fill").foregroundStyle(Theme.text).fontWeight(.semibold)
+                        }
+                    }
                 }.font(.system(size: 12)).padding(10).background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             }
             if open {
@@ -2531,7 +2649,7 @@ struct JobRow: View {
         case .running: Pill(text: L("качаю", "downloading"), color: Theme.pink)
         case .done: Pill(text: L("готово", "done"), color: Theme.green)
         case .stopped: Pill(text: L("на паузе", "paused"), color: .orange)
-        case .failed: Pill(text: L("ошибки", "errors"), color: .red)
+        case .failed: Pill(text: j.autoRetry ? (m.online ? L("сбой сети · повторю сам", "network error · will retry") : L("нет сети · жду", "offline · waiting")) : L("ошибки", "errors"), color: .red)
         }
     }
 }
