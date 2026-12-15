@@ -153,9 +153,24 @@ final class NetWatch: @unchecked Sendable {
     }
 }
 
-/// язык интерфейса: «ru» (по умолчанию) или «en»
+/// язык интерфейса: «ru» или «en»; при первом запуске — как у системы (см. initLanguage)
 var isEN: Bool { UserDefaults.standard.string(forKey: "lang") == "en" }
 func L(_ ru: String, _ en: String) -> String { isEN ? en : ru }
+
+/// Язык по умолчанию: русский Mac → «ru», любой другой → «en».
+/// Кто уже пользовался приложением (есть его данные) и не трогал настройку — остаётся на русском, как было.
+func defaultLanguage(preferred: [String], hadData: Bool) -> String {
+    if hadData { return "ru" }
+    return (preferred.first ?? "en").hasPrefix("ru") ? "ru" : "en"
+}
+
+/// Первый запуск: записываем язык один раз, дальше его меняют только в настройках.
+func initLanguage() {
+    let d = UserDefaults.standard
+    guard d.string(forKey: "lang") == nil else { return }
+    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("DiskLoader")
+    d.set(defaultLanguage(preferred: Locale.preferredLanguages, hadData: FileManager.default.fileExists(atPath: support.path)), forKey: "lang")
+}
 
 let UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
 
@@ -3240,6 +3255,7 @@ struct MegaLoaderApp: App {
         if let other = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "app.diskloader").first(where: { $0.processIdentifier != me }) {
             other.activate(); exit(0)
         }
+        initLanguage()
         NSApplication.shared.setActivationPolicy(.regular); log("=== MegaLoader запущен ===")
     }
     var body: some Scene {
