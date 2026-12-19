@@ -80,8 +80,9 @@ func human(_ e: Error) -> String {
             switch c {
             case 401, 403: return L("Доступ закрыт. Попроси владельца открыть ссылку для всех («Доступ по ссылке»).", "Access denied. Ask the owner to make the link public (“Anyone with the link”).")
             case 404, 410: return L("Файла по ссылке больше нет — его удалили или переместили на диске владельца.", "The file is no longer available — the owner deleted or moved it.")
-            case 429: return L("Сервис временно ограничил скачивание. Сам попробую снова чуть позже — с того же места.", "The service has temporarily limited downloads. I'll retry a bit later on my own — from the same spot.")
-            case 500...599: return L("У сервиса сейчас сбой (ошибка \(c)). Сам попробую снова чуть позже — с того же места.", "The service is having problems (error \(c)). I'll retry a bit later on my own — from the same spot.")
+            case 408: return L("Истекло время ожидания запроса.", "The request timed out.")
+            case 429: return L("Сервис временно ограничил скачивание.", "The service has temporarily limited downloads.")
+            case 500...599: return L("У сервиса сейчас сбой (ошибка \(c)).", "The service is having problems (error \(c)).")
             default: return L("Сервис ответил ошибкой \(c). Попробуй «Продолжить»; если повторится — открой Журнал.", "The service returned error \(c). Try “Resume”; if it happens again, open the Log.")
             }
         case .parse(let s): return s.prefix(1).uppercased() + s.dropFirst() + "."
@@ -89,12 +90,12 @@ func human(_ e: Error) -> String {
     }
     if let u = e as? URLError {
         switch u.code {
-        case .notConnectedToInternet: return L("Нет интернета. Как только сеть появится — продолжу сам с того же места.", "No internet. Once you're back online, I'll continue on my own from the same spot.")
-        case .timedOut: return L("Сервер слишком долго не отвечал (часто — смена сети). Продолжу сам с того же места.", "The server took too long to respond (often a network switch). I'll continue on my own from the same spot.")
-        case .networkConnectionLost: return L("Связь оборвалась. Продолжу сам с того же места, как только сеть вернётся.", "The connection dropped. I'll continue on my own from the same spot once the network is back.")
+        case .notConnectedToInternet: return L("Нет интернета.", "No internet connection.")
+        case .timedOut: return L("Сервер не ответил вовремя.", "The server took too long to respond.")
+        case .networkConnectionLost: return L("Связь оборвалась.", "The connection dropped.")
         case .cannotFindHost, .dnsLookupFailed: return L("Не получается найти сервер. Проверь интернет или VPN.", "Can't reach the server. Check your internet or VPN.")
         case .cancelled: return L("Остановлено.", "Stopped.")
-        default: return L("Проблема с сетью (\(u.code.rawValue)). Продолжу сам с того же места, как только сеть вернётся.", "Network problem (\(u.code.rawValue)). I'll continue on my own from the same spot once the network is back.")
+        default: return L("Проблема с сетью (\(u.code.rawValue)).", "Network problem (\(u.code.rawValue)).")
         }
     }
     let n = e as NSError
@@ -1479,6 +1480,12 @@ final class Job: ObservableObject, Identifiable {
     // автопродолжение после сетевого сбоя: задача красная, но сама продолжит, когда сеть вернётся
     @Published var autoRetry = false
     @Published var nextAuto = Date.distantFuture
+    static let retryLimit = 30
+    var willRetry: Bool {
+        if state == .failed { return autoRetry }
+        return state == .running && !cancelled && netFails > 0 &&
+            (autoTries < Self.retryLimit || bytesDone > bytesAtAuto)
+    }
     var netFails = 0                          // сколько файлов этого запуска упало из-за сети
     var autoTries = 0                         // автопопыток подряд без прогресса
     var bytesAtAuto: Int64 = -1
@@ -2016,7 +2023,7 @@ final class Manager: NSObject, ObservableObject {
             // упало из-за сети — остаётся красной, но продолжится сама (сеть появится или по расписанию). 30 попыток подряд без единого байта — сдаёмся
             if j.state == .failed && j.netFails > 0 {
                 if j.bytesDone > j.bytesAtAuto { j.autoTries = 0 }
-                j.autoRetry = j.autoTries < 30
+                j.autoRetry = j.autoTries < Job.retryLimit
                 j.nextAuto = Date().addingTimeInterval(Manager.autoDelay(j.autoTries))
                 log(j.autoRetry ? "  сетевой сбой: продолжу сам через \(Int(Manager.autoDelay(j.autoTries))) с или как только появится сеть" : "  сетевой сбой: 30 попыток без прогресса — жду нажатия «Продолжить»")
             } else { j.autoRetry = false; j.autoTries = 0 }
@@ -2542,7 +2549,8 @@ struct JobRow: View {
     @ObservedObject var j: Job
     @ObservedObject var m: Manager
     @State var open = false
-    var color: Color { j.state == .failed ? .red : j.state == .done ? Theme.green : Theme.pink }
+    var failureColor: Color { j.willRetry && j.netFails == j.failed.count ? .yellow : .red }
+    var color: Color { j.state == .failed ? failureColor : j.state == .done ? Theme.green : Theme.pink }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -2593,12 +2601,22 @@ struct JobRow: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(Array(j.failed.prefix(4).enumerated()), id: \.offset) { _, t in
                         HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+                            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(failureColor)
                             Text(t).foregroundStyle(Theme.text.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     if j.failed.count > 4 { Text(L("и ещё \(j.failed.count - 4) — подробности в Журнале", "and \(j.failed.count - 4) more — see the Log")).foregroundStyle(Theme.dim) }
-                    if j.state == .failed && j.autoRetry {
+                    if j.state == .running && j.willRetry && j.netFails == j.failed.count {
+                        Label(L("Загрузка продолжается. После остальных файлов MegaLoader сам попробует докачать эти файлы. Ничего нажимать не нужно.",
+                                "The download is still running. MegaLoader will retry these files after the others finish. No action needed."),
+                              systemImage: "arrow.clockwise.circle.fill")
+                            .foregroundStyle(Theme.text).fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
+                    } else if j.state == .failed && j.netFails > 0 && !j.autoRetry {
+                        Label(L("После \(Job.retryLimit) попыток без прогресса автоповтор остановлен. Проверь соединение и нажми ▶, чтобы продолжить.",
+                                "Automatic retries stopped after \(Job.retryLimit) attempts without progress. Check your connection and press ▶ to resume."),
+                              systemImage: "pause.circle.fill")
+                            .foregroundStyle(Theme.text).fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
+                    } else if j.state == .failed && j.autoRetry {
                         TimelineView(.periodic(from: .now, by: 1)) { _ in
                             let left = Int(max(0, j.nextAuto.timeIntervalSinceNow).rounded())
                             Label(!m.online ? L("Нет сети. Продолжу сам с того же места, как только она появится.", "No network. I'll continue from the same spot as soon as it's back.")
@@ -2606,7 +2624,7 @@ struct JobRow: View {
                                   systemImage: "arrow.clockwise.circle.fill").foregroundStyle(Theme.text).fontWeight(.semibold)
                         }
                     }
-                }.font(.system(size: 12)).padding(10).background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }.font(.system(size: 12)).padding(10).background(failureColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             }
             if open {
                 // путь: каждая часть открывает свою папку (куда скачивали → папка задачи)
@@ -2664,7 +2682,7 @@ struct JobRow: View {
         case .running: Pill(text: L("качаю", "downloading"), color: Theme.pink)
         case .done: Pill(text: L("готово", "done"), color: Theme.green)
         case .stopped: Pill(text: L("на паузе", "paused"), color: .orange)
-        case .failed: Pill(text: j.autoRetry ? (m.online ? L("сбой сети · повторю сам", "network error · will retry") : L("нет сети · жду", "offline · waiting")) : L("ошибки", "errors"), color: .red)
+        case .failed: Pill(text: j.autoRetry ? (m.online ? L("сбой сети · повторю сам", "network error · will retry") : L("нет сети · жду", "offline · waiting")) : L("ошибки", "errors"), color: failureColor)
         }
     }
 }
